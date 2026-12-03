@@ -297,3 +297,101 @@ class NewStaffNeedPositionAndLevel(AdminBase):
         self.assertEqual(self.super.patch(f"/api/admins/{self.regular.pk}/", {"first_name": "Rex"}, format="json").status_code, 200)   # untouched position
         self.super.patch(f"/api/admins/{self.regular.pk}/", {"designation": "Accountant"}, format="json")
         self.assertEqual(self.super.patch(f"/api/admins/{self.regular.pk}/", {"designation": ""}, format="json").status_code, 400)
+
+
+class DraftHistory(AdminBase):
+    """Who changed a draft, when and what, without a line for every autosave."""
+
+    def save(self, client=None, **extra):
+        data = {"save_draft": "1", "kind": "outreach", "recipient": "c@x.com", "subject": "Hello", "body": "first", **extra}
+        return (client or self.regular_client).post("/api/emails/", data, format="multipart")
+
+    def history(self, draft_id, client=None):
+        return (client or self.super).get(f"/api/sent-emails/{draft_id}/history/").data
+
+    def test_a_new_draft_records_who_started_it(self):
+        User.objects.filter(pk=self.regular.pk).update(first_name="Jane", last_name="Doe", designation="Procurement Officer")
+        d = self.save().data["id"]
+        h = self.history(d)
+        self.assertEqual(len(h), 1)
+        self.assertEqual((h[0]["by"], h[0]["title"], h[0]["changes"]), ("Jane Doe", "Procurement Officer", ["Started the draft"]))
+        row = SentEmail.objects.get(pk=d)
+        self.assertEqual((row.created_by_id, row.updated_by_id), (self.regular.pk, self.regular.pk))
+
+    def test_the_list_shows_when_and_by_whom(self):
+        User.objects.filter(pk=self.regular.pk).update(first_name="Jane", last_name="Doe")
+        self.save()
+        row = [r for r in self.super.get("/api/sent-emails/").data if r["status"] == "draft"][0]
+        self.assertEqual(row["updated_by"], "Jane Doe")
+        self.assertTrue(row["updated_at"])
+
+    def test_autosaves_by_one_person_become_one_line_with_the_net_change(self):
+        d = self.save().data["id"]
+        for body in ("first, and", "first, and more", "first, and more words"):
+            self.save(draft_id=d, body=body)
+        self.save(draft_id=d, subject="Hello there", body="first, and more words")
+        h = self.history(d)
+        self.assertEqual(len(h), 2)                                  # the start, and one merged line of edits
+        newest = h[0]
+        self.assertEqual(newest["saves"], 4)
+        self.assertIn('Subject: "Hello" → "Hello there"', newest["changes"])
+        self.assertIn("Message edited (+16 characters)", newest["changes"])
+
+    def test_an_edit_that_was_undone_is_not_reported(self):
+        d = self.save().data["id"]
+        self.save(draft_id=d, body="first, but longer")
+        self.save(draft_id=d, body="first")
+        self.assertFalse(self.history(d)[0]["changes"] and "Message" in " ".join(self.history(d)[0]["changes"]))
+
+    def test_a_save_that_changes_nothing_leaves_no_trace(self):
+        d = self.save().data["id"]
+        before = SentEmail.objects.get(pk=d).updated_at
+        self.save(draft_id=d)
+        self.assertEqual(len(self.history(d)), 1)
+        self.assertEqual(SentEmail.objects.get(pk=d).updated_at, before)
+
+    def test_another_person_gets_their_own_line(self):
+        User.objects.filter(pk=self.regular.pk).update(first_name="Jane", last_name="Doe")
+        d = self.save().data["id"]
+        self.save(client=self.super, draft_id=d, subject="Boss changed this")
+        h = self.history(d)
+        self.assertEqual([x["by"] for x in h][:1], [User.objects.get(pk=self.admin.pk).full_name or self.admin.username])
+        self.assertEqual(len(h), 2)
+        self.assertEqual(SentEmail.objects.get(pk=d).updated_by_id, self.admin.pk)
+
+    def test_a_line_after_a_long_pause_is_a_new_line(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        d = self.save().data["id"]
+        self.save(draft_id=d, subject="One")
+        from .models import DraftEdit
+        DraftEdit.objects.filter(draft_id=d).update(at=timezone.now() - timedelta(minutes=30))
+        self.save(draft_id=d, subject="Two")
+        self.assertEqual(len(self.history(d)), 3)
+
+    def test_cc_and_price_table_changes_are_described(self):
+        d = self.save().data["id"]
+        self.save(draft_id=d, cc=["a@x.com", "b@x.com"], kind="rfq_reply", items=json.dumps([{"description": "x", "quantity": "1", "unit_price": "10"}]), service_charge="5", service_mode="percent")
+        changes = self.history(d)[0]["changes"]
+        self.assertIn("Added Cc: a@x.com, b@x.com", changes)
+        self.assertIn("Price table: 0 rows → 1 row", changes)
+        self.assertIn('Service Charge set to "5"', changes)
+        self.assertIn('Email type: "Reach out" → "Reply to a quote request"', changes)
+
+    def test_the_message_text_itself_is_never_copied_into_the_history(self):
+        d = self.save(body="a very private sentence").data["id"]
+        self.save(draft_id=d, body="another very private sentence")
+        self.assertNotIn("private", json.dumps(self.history(d), default=str))
+
+    def test_history_goes_with_the_draft_and_needs_an_admin(self):
+        d = self.save().data["id"]
+        self.assertEqual(self.anon.get(f"/api/sent-emails/{d}/history/").status_code, 401)
+        self.super.post(f"/api/sent-emails/{d}/discard/")
+        from .models import DraftEdit
+        self.assertEqual(DraftEdit.objects.filter(draft_id=d).count(), 0)
+
+    def test_a_removed_person_still_reads_right(self):
+        User.objects.filter(pk=self.regular.pk).update(first_name="Jane", last_name="Doe")
+        d = self.save().data["id"]
+        User.objects.filter(pk=self.regular.pk).delete()
+        self.assertEqual(self.history(d)[0]["by"], "Jane Doe")

@@ -354,6 +354,10 @@ class SentEmail(models.Model):
     rfq = models.ForeignKey("RFQ", null=True, blank=True, on_delete=models.SET_NULL, related_name="sent_emails")
     # a saved draft: the form exactly as it was left (price rows as typed, currency, delivery, VAT)
     draft = models.JSONField(default=dict, blank=True)
+    # drafts: who started and who last changed it, and when (set by the code that saves a draft, never by the sending thread)
+    updated_at = models.DateTimeField(default=timezone.now)
+    created_by = models.ForeignKey("User", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    updated_by = models.ForeignKey("User", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.QUEUED)
     error = models.TextField(blank=True)
     provider_message_id = models.CharField(max_length=100, blank=True)
@@ -471,3 +475,20 @@ class SocialFeed(models.Model):
 
     def __str__(self):
         return f"{self.key} (fetched {self.fetched_at})"
+
+
+class DraftEdit(models.Model):
+    """One line in a draft's history: who changed it, when, and what. Saves by the same person within a few minutes are
+    merged into one line (autosave saves every second or two). Names are copied here so the line still reads right if the
+    person is later renamed or removed. Goes away with the draft."""
+
+    draft = models.ForeignKey(SentEmail, related_name="edits", on_delete=models.CASCADE)
+    user = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    user_name = models.CharField(max_length=200, blank=True)
+    user_title = models.CharField(max_length=80, blank=True)
+    at = models.DateTimeField(default=timezone.now)
+    saves = models.PositiveIntegerField(default=1)
+    changes = models.JSONField(default=list, blank=True)   # [{"f": "subject", "old": "...", "new": "..."}, ...]
+
+    class Meta:
+        ordering = ["-at"]

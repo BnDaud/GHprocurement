@@ -520,10 +520,19 @@ class SentEmailListSerial(ModelSerializer):
         model = SentEmail
         fields = ["id", "reference", "kind", "recipient", "recipient_name", "cc", "bcc", "sender_name", "sender_title", "subject",
                   "valid_days", "attachments_count", "attachments", "status",
-                  "created_at", "sent_at", "order_reference", "total"]
+                  "created_at", "sent_at", "order_reference", "total", "updated_at", "updated_by", "updated_by_title"]
 
     order_reference = SerializerMethodField()
     total = SerializerMethodField()
+    updated_by = SerializerMethodField()
+    updated_by_title = SerializerMethodField()
+
+    def get_updated_by(self, obj):
+        u = obj.updated_by
+        return (u.full_name or u.username) if u else ""
+
+    def get_updated_by_title(self, obj):
+        return obj.updated_by.designation if obj.updated_by else ""
 
     def get_order_reference(self, obj):
         return obj.rfq.reference if obj.rfq_id else ""

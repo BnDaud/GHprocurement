@@ -397,16 +397,21 @@ class EmailView(APIView):
             title=d["title"], body=d["body"], valid_days=d["valid_days"] if d["kind"] == "rfq_reply" else None,
             rfq=d["rfq"], draft={"items": d["items"], "currency": d["currency"], "shipping": d["shipping"], "service_charge": d["service_charge"], "service_mode": d["service_mode"], "vat_percent": d["vat_percent"]},
         )
+        from . import drafthistory
         record = None
         if d.get("draft_id"):
             record = SentEmail.objects.filter(pk=d["draft_id"], status=SentEmail.Status.DRAFT).first()
             if record is None:
                 return Response({"detail": "That draft no longer exists."}, status=status.HTTP_404_NOT_FOUND)
+            before = drafthistory.snapshot(record)
             for k, v in fields.items():
                 setattr(record, k, v)
             record.save()
+            # who changed what, when (a save that changes nothing leaves no trace)
+            drafthistory.record_edit(record, request.user, drafthistory.diff(before, drafthistory.snapshot(record)))
         else:
-            record = SentEmail.objects.create(status=SentEmail.Status.DRAFT, **fields)
+            record = SentEmail.objects.create(status=SentEmail.Status.DRAFT, created_by=request.user, **fields)
+            drafthistory.record_edit(record, request.user, [{"f": "created"}])
         return Response({"id": str(record.pk), "status": "draft", "saved_at": timezone.now()}, status=status.HTTP_200_OK)
 
     def post(self, request):
@@ -509,6 +514,15 @@ class SentEmailView(ReadOnlyModelViewSet):
             return Response({"detail": "Only drafts can be deleted."}, status=status.HTTP_400_BAD_REQUEST)
         record.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=True, methods=["get"], url_path="history")
+    def history(self, request, pk=None):
+        """Who has changed this draft, newest first, with when and what."""
+        from . import drafthistory
+        record = self.get_object()
+        out = [{"id": e.pk, "by": e.user_name or "Someone", "title": e.user_title, "at": e.at, "saves": e.saves,
+                "changes": [t for t in (drafthistory.describe(c) for c in e.changes) if t]} for e in record.edits.all()]
+        return Response([x for x in out if x["changes"]])   # a run of saves that ended where it began says nothing
 
     @action(detail=True, methods=["get"], url_path="html")
     def html(self, request, pk=None):
