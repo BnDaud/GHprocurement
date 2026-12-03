@@ -421,6 +421,7 @@ class EmailView(APIView):
         serializer.is_valid(raise_exception=True)
 
         validated_data = serializer.validated_data
+        from . import drafthistory
         from .task import sender_for
         sender = sender_for(request.user)   # the email is from whoever is signed in, with their own position
         validated_data.update(sender)
@@ -445,8 +446,9 @@ class EmailView(APIView):
             quote=validated_data.get("quote") or {},
             rfq=validated_data.get("rfq"),
         )
-        if validated_data.get("draft_id"):
-            SentEmail.objects.filter(pk=validated_data["draft_id"], status=SentEmail.Status.DRAFT).delete()
+        # the history of who wrote it goes with the email (the draft row itself is removed), and sending is its last line
+        draft = SentEmail.objects.filter(pk=validated_data["draft_id"], status=SentEmail.Status.DRAFT).first() if validated_data.get("draft_id") else None
+        drafthistory.carry_over(draft, record, request.user)
         order = validated_data.get("rfq")
         log(request, A.EMAIL_SENT, "email", validated_data["subject"],
             f"to {validated_data['recipient']}" + (f", cc {len(validated_data['cc'])}" if validated_data.get("cc") else "") + (f", bcc {len(validated_data['bcc'])}" if validated_data.get("bcc") else "") + (f", {record.reference}" if record.reference else "")

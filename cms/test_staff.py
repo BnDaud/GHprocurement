@@ -395,3 +395,53 @@ class DraftHistory(AdminBase):
         d = self.save().data["id"]
         User.objects.filter(pk=self.regular.pk).delete()
         self.assertEqual(self.history(d)[0]["by"], "Jane Doe")
+
+
+class HistoryStaysAfterSending(AdminBase):
+    """'Updated at' and 'updated by' (and the history) remain once the email has been sent."""
+
+    def send(self, client, **extra):
+        data = {"kind": "outreach", "recipient": "c@x.com", "subject": "Hello", "title": "Hello", "body": "Hi there", **extra}
+        with mock.patch("cms.views.threading.Thread", Inline), mock.patch("cms.task._record_outcome"):
+            return client.post("/api/emails/", data, format="multipart")
+
+    def draft(self, client, **extra):
+        data = {"save_draft": "1", "kind": "outreach", "recipient": "c@x.com", "subject": "Hello", "body": "Hi there", **extra}
+        return client.post("/api/emails/", data, format="multipart").data["id"]
+
+    def sent_row(self):
+        return [r for r in self.super.get("/api/sent-emails/").data if r["status"] != "draft"][0]
+
+    def test_the_draft_history_moves_to_the_sent_email(self):
+        User.objects.filter(pk=self.regular.pk).update(first_name="Jane", last_name="Doe", designation="Procurement Officer")
+        d = self.draft(self.regular_client)
+        self.draft(self.regular_client, draft_id=d, body="Hi there, more")
+        self.draft(self.super, draft_id=d, subject="Boss edit", body="Hi there, more")
+        self.assertEqual(self.send(self.super, draft_id=d, subject="Boss edit", body="Hi there, more").status_code, 200)
+        self.assertFalse(SentEmail.objects.filter(pk=d).exists())                      # the draft row is gone...
+        row = self.sent_row()
+        hist = self.super.get(f"/api/sent-emails/{row['id']}/history/").data           # ...its history is not
+        self.assertEqual([h["changes"][0] for h in hist][0], "Sent the email")
+        self.assertIn("Started the draft", [c for h in hist for c in h["changes"]])
+        self.assertIn('Subject: "Hello" → "Boss edit"', [c for h in hist for c in h["changes"]])
+        self.assertIn("Jane Doe", [h["by"] for h in hist])
+
+    def test_updated_at_and_by_are_the_sending_moment_and_the_sender(self):
+        User.objects.filter(pk=self.admin.pk).update(first_name="Abdul", last_name="Razaq", designation="Chief Executive Officer")
+        d = self.draft(self.regular_client)
+        self.send(self.super, draft_id=d)
+        row = self.sent_row()
+        self.assertEqual((row["updated_by"], row["updated_by_title"]), ("Abdul Razaq", "Chief Executive Officer"))
+        self.assertTrue(row["updated_at"])
+
+    def test_an_email_sent_without_a_draft_still_says_who_sent_it(self):
+        self.send(self.regular_client)
+        hist = self.super.get(f"/api/sent-emails/{self.sent_row()['id']}/history/").data
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]["changes"], ["Sent the email"])
+
+    def test_old_emails_fall_back_to_the_name_they_were_sent_with(self):
+        rec = SentEmail.objects.create(kind="outreach", recipient="c@x.com", subject="Old", title="Old", body="b", status="sent",
+                                       sender_name="Lawal Abdur-Razaq", sender_title="")
+        row = [r for r in self.super.get("/api/sent-emails/").data if r["id"] == str(rec.pk)][0]
+        self.assertEqual(row["updated_by"], "Lawal Abdur-Razaq")

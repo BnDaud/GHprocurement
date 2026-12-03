@@ -86,6 +86,8 @@ def describe(c):
     f, old, new = c["f"], c.get("old"), c.get("new")
     if f == "created":
         return "Started the draft"
+    if f == "sent":
+        return "Sent the email"
     if f == "body":
         gap = (new or 0) - (old or 0)
         return "Message edited (" + (f"+{gap} characters" if gap > 0 else f"{gap} characters".replace("-", "−") if gap < 0 else "rewritten") + ")"
@@ -136,3 +138,21 @@ def record_edit(draft, user, changes, now=None):
     draft.updated_by = user
     draft.save(update_fields=["updated_at", "updated_by"])
     return edit
+
+
+def carry_over(draft, sent, user, now=None):
+    """The email has just been sent. Whatever was recorded while it was a draft moves to the sent email (so 'updated at' and
+    'updated by' stay), the draft row is removed, and sending itself becomes the newest line. An email sent without a
+    draft still gets that one line, so every email says who sent it."""
+    now = now or timezone.now()
+    if draft is not None:
+        DraftEdit.objects.filter(draft=draft).update(draft=sent)
+        sent.created_by = draft.created_by or user
+        draft.delete()
+    else:
+        sent.created_by = user
+    name, title = who(user)
+    DraftEdit.objects.create(draft=sent, user=user, user_name=name, user_title=title, at=now, changes=[{"f": "sent"}])
+    sent.updated_at = now
+    sent.updated_by = user
+    sent.save(update_fields=["created_by", "updated_at", "updated_by"])

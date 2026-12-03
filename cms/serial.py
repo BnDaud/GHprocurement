@@ -529,10 +529,10 @@ class SentEmailListSerial(ModelSerializer):
 
     def get_updated_by(self, obj):
         u = obj.updated_by
-        return (u.full_name or u.username) if u else ""
+        return (u.full_name or u.username) if u else (obj.sender_name or "")
 
     def get_updated_by_title(self, obj):
-        return obj.updated_by.designation if obj.updated_by else ""
+        return obj.updated_by.designation if obj.updated_by else (obj.sender_title or "")
 
     def get_order_reference(self, obj):
         return obj.rfq.reference if obj.rfq_id else ""
